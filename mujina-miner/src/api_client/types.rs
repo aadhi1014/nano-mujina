@@ -232,8 +232,9 @@ pub struct PsuStatusResponse {
     /// established. `null` if the chip couldn't be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attached: Option<bool>,
-    /// Power ceiling classified from `bus_v` alone (see
-    /// `pd_ceiling_w_for_voltage`'s doc comment). `null` if `bus_v` is
+    /// Charger power ceiling: the PD chip's advertised capability for the
+    /// active voltage when readable, else classified from `bus_v` alone
+    /// (see `detect_pd_ceiling_w`'s doc comment). `null` if `bus_v` is
     /// unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detected_ceiling_w: Option<f64>,

@@ -9,14 +9,15 @@
 //! twelve -- there is one UART and one IPC channel, and `rtos_core.elf`
 //! does its own per-chip addressing internally (`toast_chip_select`).
 //!
-//! # Known limitation: extranonce2 width
+//! # Extranonce2 width
 //!
-//! The pool advertises `extranonce2_size=8`; the A3197S chip has exactly
-//! one 32-bit `nonce2` slot (`struct ipc_job.nonce2_start`, a `uint32_t`).
-//! The lower 32 bits of the scheduler's 8-byte extranonce2 go into the
-//! chip's nonce2 register; the fixed upper 32 bits (`en2_high`) are
-//! spliced into the coinbase right after it, so the coinbase length and
-//! merkle root match what the pool expects.
+//! Pools negotiate different `extranonce2_size`s (e.g. 3, 4, 6, 8 bytes).
+//! The A3197S chip has exactly one 32-bit `nonce2` slot
+//! (`struct ipc_job.nonce2_start`, a `uint32_t`), so it varies the low
+//! `min(size, 4)` bytes (`nonce2_size` in the IPC job); for sizes above
+//! 4 the fixed upper bytes (`en2_high`) are spliced into the coinbase
+//! right after it, so the coinbase length and merkle root match what the
+//! pool expects. Ported from IxTechCrypto/mujina.
 //!
 //! # Byte-order notes
 //!
@@ -495,6 +496,43 @@ const AUTOTUNE_ANCHORS: [(f64, [u32; 4], u32, f64); 3] = [
 /// limit across `AUTOTUNE_ANCHORS` (HIGH's 90C) regardless of level, at
 /// explicit user request. Power itself is bounded separately by
 /// `effective_safety_w` in the autotune block, regardless of level.
+/// Voltage/frequency ordering, per Canaan's reference V/F loop
+/// (canaan_sdk_for_linux `mm_vf.c`, `vf_step_toward()`): raise voltage
+/// *before* raising frequency, and lower frequency *before* lowering
+/// voltage, so the chips never run a clock at a voltage meant for a
+/// lower one. rtos_core ramps frequency asynchronously (10MHz/s), so a
+/// voltage decrease is queued and applied only once every chip's
+/// read-back PLL frequency has come down (`pll_settled_at_or_below`).
+/// Increases (and the first-ever voltage, when nothing is known) apply
+/// immediately.
+fn is_voltage_decrease(current_mv: Option<i32>, new_mv: i32) -> bool {
+    current_mv.is_some_and(|cur| new_mv < cur)
+}
+
+/// Upper bound on how long a queued voltage decrease waits for the
+/// frequency ramp -- a full LOW<->HIGH-plus ramp is ~25s at 10MHz/s.
+/// After this the decrease is applied anyway, so a missing/stale status
+/// read can't pin the rail high indefinitely.
+const VOLTAGE_DOWN_SETTLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Read-back tolerance: the PLL table's code for a requested frequency
+/// rounds up to the next entry (~1.5MHz spacing), e.g. 380 -> 381.
+const PLL_READBACK_TOLERANCE_MHZ: u32 = 3;
+
+/// True when the status carries at least one chip and every chip's
+/// read-back PLL frequency (per domain) is at or below `commanded`,
+/// within `PLL_READBACK_TOLERANCE_MHZ`.
+fn pll_settled_at_or_below(st: &Nano3sStatus, commanded: &[u32; 4]) -> bool {
+    let n = (st.chip_count as usize).min(NANO3S_STATUS_MAX_CHIPS);
+    n > 0
+        && st.chips[..n].iter().all(|c| {
+            c.pll_freq
+                .iter()
+                .zip(commanded)
+                .all(|(&got, &want)| got as u32 <= want + PLL_READBACK_TOLERANCE_MHZ)
+        })
+}
+
 fn level_to_freq_voltage_limit(level: f64) -> ([u32; 4], u32, f64) {
     let level = level.max(0.0);
     let (lo, hi) = if level <= 0.5 {
@@ -584,8 +622,6 @@ fn word_bswap32(bytes: &[u8]) -> Vec<u8> {
 /// Header layout offset for the merkle root field, matching the wire
 /// contract `rtos_core.elf`'s `miner_gen_nonce2_work()` parses.
 const HEADER_MERKLE_OFFSET: i32 = 36;
-/// Nonce2 field width -- the A3197S's single 32-bit nonce2 register.
-const NONCE2_SIZE: i32 = 4;
 
 // ---------------------------------------------------------------------------
 // Board registration
@@ -650,6 +686,10 @@ struct JobContext {
     coinbase1: Vec<u8>,
     coinbase2: Vec<u8>,
     extranonce1: Vec<u8>,
+    /// Pool-negotiated extranonce2 width in bytes (e.g. 3, 4, 6, 8). The
+    /// chip varies the low `min(en2_size, 4)` bytes; any bytes past 4
+    /// come from `en2_high`.
+    en2_size: u8,
     /// Fixed upper 32 bits of the pool's 8-byte extranonce2 space for
     /// this job. The chip only varies the lower 32 bits (its one 32-bit
     /// nonce2 register); this fixed upper half is spliced into the
@@ -675,13 +715,15 @@ struct JobContext {
 /// into `coinbase1` declares, so it is not a well-formed, parseable
 /// transaction, but `sha256d` doesn't care.
 fn compute_merkle_root_for_nonce2(ctx: &JobContext, nonce2: u32) -> bitcoin::TxMerkleNode {
-    let mut coinbase = Vec::with_capacity(
-        ctx.coinbase1.len() + ctx.extranonce1.len() + NONCE2_SIZE as usize + 4 + ctx.coinbase2.len(),
-    );
+    let en2_size = ctx.en2_size as usize;
+    let chip_bytes = en2_size.min(4);
+    let high_bytes = en2_size.saturating_sub(4);
+    let mut coinbase =
+        Vec::with_capacity(ctx.coinbase1.len() + ctx.extranonce1.len() + en2_size + ctx.coinbase2.len());
     coinbase.extend_from_slice(&ctx.coinbase1);
     coinbase.extend_from_slice(&ctx.extranonce1);
-    coinbase.extend_from_slice(&nonce2.to_le_bytes());
-    coinbase.extend_from_slice(&ctx.en2_high.to_le_bytes());
+    coinbase.extend_from_slice(&nonce2.to_le_bytes()[..chip_bytes]);
+    coinbase.extend_from_slice(&ctx.en2_high.to_le_bytes()[..high_bytes]);
     coinbase.extend_from_slice(&ctx.coinbase2);
 
     let mut current = sha256d::Hash::hash(&coinbase).to_byte_array();
@@ -769,10 +811,18 @@ fn verify_and_build_share(ctx: &JobContext, nonce2: u32, nonce: u32, mid_id: u8)
         hash,
         version,
         ntime: ctx.ntime,
-        // Full 8-byte value (fixed en2_high | chip-variable nonce2), not
-        // just NONCE2_SIZE=4 bytes -- must match `state.extranonce2_size`
-        // (8) exactly.
-        extranonce2: Extranonce2::new(((ctx.en2_high as u64) << 32) | (nonce2 as u64), 8).ok(),
+        // Exactly the pool-negotiated width (`ctx.en2_size`): the chip's
+        // low bytes, plus `en2_high` above 4 bytes. Ported from
+        // IxTechCrypto/mujina (dynamic extranonce2).
+        extranonce2: {
+            let val = if ctx.en2_size <= 4 {
+                let mask = if ctx.en2_size == 4 { 0xFFFF_FFFFu64 } else { (1u64 << (ctx.en2_size * 8)) - 1 };
+                (nonce2 as u64) & mask
+            } else {
+                ((ctx.en2_high as u64) << 32) | (nonce2 as u64)
+            };
+            Extranonce2::new(val, ctx.en2_size).ok()
+        },
         // Uses this nonce's own achieved difficulty (`diff`, computed
         // above) rather than `ctx.share_target`, since every reported
         // nonce is recorded (not just accepted shares) -- an unbiased
@@ -967,7 +1017,13 @@ fn send_task_to_chain(job_id: u32, task: &HashTask, work_restart: bool) -> Resul
     // value at submission time. rtos_core.elf only ever varies bytes
     // [nonce2_offset, nonce2_offset+4) and copies the rest of the
     // coinbase (including this fixed segment) verbatim.
-    let en2_high = (en2.value() >> 32) as u32;
+    // Pool-negotiated width (Ocean/Parasite/Braiins/PowerPool differ):
+    // the chip writes the low `min(en2_size, 4)` bytes; anything past 4
+    // is this fixed `en2_high` segment.
+    let en2_size = en2.size();
+    let chip_nonce2_size = en2_size.min(4) as i32;
+    let high_en2_bytes = en2_size.saturating_sub(4) as usize;
+    let en2_high = if high_en2_bytes > 0 { (en2.value() >> 32) as u32 } else { 0 };
 
     let coinbase1 = mrt.coinbase1.clone();
     let extranonce1 = mrt.extranonce1.clone();
@@ -978,11 +1034,11 @@ fn send_task_to_chain(job_id: u32, task: &HashTask, work_restart: bool) -> Resul
     // convention. rtos_core.elf's miner_gen_nonce2_work() overwrites these
     // bytes on every task_send_work() call using its own internal nonce2
     // counter, so this initial value only matters for the first send.
-    let mut coinbase = Vec::with_capacity(coinbase1.len() + extranonce1.len() + NONCE2_SIZE as usize + 4 + coinbase2.len());
+    let mut coinbase = Vec::with_capacity(coinbase1.len() + extranonce1.len() + en2_size as usize + coinbase2.len());
     coinbase.extend_from_slice(&coinbase1);
     coinbase.extend_from_slice(&extranonce1);
-    coinbase.extend_from_slice(&nonce2_start.to_le_bytes());
-    coinbase.extend_from_slice(&en2_high.to_le_bytes());
+    coinbase.extend_from_slice(&nonce2_start.to_le_bytes()[..chip_nonce2_size as usize]);
+    coinbase.extend_from_slice(&en2_high.to_le_bytes()[..high_en2_bytes]);
     coinbase.extend_from_slice(&coinbase2);
 
     let nmerkles = mrt.merkle_branches.len();
@@ -1011,7 +1067,7 @@ fn send_task_to_chain(job_id: u32, task: &HashTask, work_restart: bool) -> Resul
             job_id,
             nonce2_start,
             nonce2_offset,
-            NONCE2_SIZE,
+            chip_nonce2_size,
             coinbase.as_ptr(),
             coinbase.len() as u32,
             HEADER_MERKLE_OFFSET,
@@ -1034,6 +1090,7 @@ fn send_task_to_chain(job_id: u32, task: &HashTask, work_restart: bool) -> Resul
         coinbase1,
         coinbase2,
         extranonce1,
+        en2_size,
         en2_high,
         merkle_branches: mrt.merkle_branches.clone(),
         ntime: task.ntime,
@@ -1152,8 +1209,9 @@ fn read_pd_attached() -> Option<bool> {
 /// The 28V/36V/48V EPR tier is a hard USB PD 3.1 spec rule (Fixed EPR
 /// PDOs are always exactly 5A, unlike SPR tiers which vary by
 /// charger), so 140W at >=26V is not a guess. The SPR tiers below it
-/// are deliberately conservative real-world ceilings, since this board
-/// can't read the charger's actual advertised max current for those.
+/// are deliberately conservative real-world ceilings. This is now only
+/// the fallback/upper bound: [`detect_pd_ceiling_w`] reads the charger's
+/// actual advertised current from the PD chip when it can.
 fn pd_ceiling_w_for_voltage(bus_v: f64) -> f64 {
     if bus_v >= 26.0 {
         140.0 // 28V EPR Fixed @ 5A (spec-mandated pairing)
@@ -1167,6 +1225,74 @@ fn pd_ceiling_w_for_voltage(bus_v: f64) -> f64 {
         15.0 // 5V @ 3A
     } else {
         f64::INFINITY // no reading -- unavailable, not "0V measured"; don't force the ceiling down on an I2C glitch
+    }
+}
+
+/// HUSB238A source-capability registers, one per fixed PDO the charger
+/// can offer: `(register, nominal volts)`. Each reads bit 7 = offered,
+/// bits 0-6 = max current in 100mA units. Register map and decoding from
+/// Canaan's reference driver (canaan_sdk_for_linux
+/// `hal/platform/linux/psu_dcdc_pd.c`, `PDO[]`/`pd_source()`);
+/// live-verified 2026-12-01 on a 100W 20V charger: 0x6A/0x6B/0x6D = 0x9e
+/// (5/9/15V @ 3.0A), 0x6E = 0xb2 (20V @ 5.0A), 0x6C/0x6F = 0x00.
+const PD_SRC_CAP_REGS: [(u32, f64); 6] =
+    [(0x6A, 5.0), (0x6B, 9.0), (0x6C, 12.0), (0x6D, 15.0), (0x6E, 20.0), (0x6F, 28.0)];
+
+/// How long a PD source-capability read stays cached. The charger's
+/// advertised capabilities only change on re-plug, and the worker loop
+/// would otherwise spawn an extra `i2cget` every status tick.
+const PD_SRC_CAP_CACHE: Duration = Duration::from_secs(30);
+
+static PD_SRC_CAP: std::sync::Mutex<Option<(std::time::Instant, f64, Option<f64>)>> =
+    std::sync::Mutex::new(None);
+
+/// The charger's advertised wattage for the PDO it is currently
+/// supplying, read from the PD chip rather than guessed: picks the PDO
+/// whose nominal voltage is closest to the measured `bus_v`, and returns
+/// `volts * max_current` if that PDO is marked offered with a non-zero
+/// current. `None` if the read fails or the chip's answer doesn't match
+/// what's measured (caller falls back to [`pd_ceiling_w_for_voltage`]).
+fn read_pd_source_capability_w(bus_v: f64) -> Option<f64> {
+    if bus_v <= 0.0 {
+        return None;
+    }
+    let &(reg, volts) = PD_SRC_CAP_REGS
+        .iter()
+        .min_by(|a, b| (a.1 - bus_v).abs().total_cmp(&(b.1 - bus_v).abs()))?;
+    // Measured voltage has to plausibly be this PDO (within 3V -- PD
+    // allows +-5%, plus cable drop under load).
+    if (volts - bus_v).abs() > 3.0 {
+        return None;
+    }
+    pd_src_cap_watts(i2c_read_byte(POWER_I2C_BUS, PD_I2C_ADDR, reg)?, volts)
+}
+
+/// Decodes one source-capability register: bit 7 = offered, bits 0-6 =
+/// max current in 100mA units. `None` if not offered or zero current.
+fn pd_src_cap_watts(cap: u8, volts: f64) -> Option<f64> {
+    let max_ma = (cap & 0x7F) as f64 * 100.0;
+    (cap & 0x80 != 0 && max_ma > 0.0).then(|| volts * max_ma / 1000.0)
+}
+
+/// Charger power ceiling: the PD chip's advertised capability when it can
+/// be read (exact, catches e.g. a 65W 20V charger), else the voltage-tier
+/// estimate. Never above the voltage-tier value, so reading the chip can
+/// only tighten the ceiling. Cached per [`PD_SRC_CAP_CACHE`] and per
+/// voltage tier, so a re-negotiation to a different voltage re-reads it.
+fn detect_pd_ceiling_w(bus_v: f64) -> f64 {
+    let estimate = pd_ceiling_w_for_voltage(bus_v);
+    if !estimate.is_finite() {
+        return estimate;
+    }
+    let mut cache = PD_SRC_CAP.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = matches!(*cache, Some((at, tier, _))
+        if at.elapsed() < PD_SRC_CAP_CACHE && tier == estimate);
+    if !fresh {
+        *cache = Some((std::time::Instant::now(), estimate, read_pd_source_capability_w(bus_v)));
+    }
+    match cache.and_then(|(_, _, w)| w) {
+        Some(advertised) => advertised.min(estimate),
+        None => estimate,
     }
 }
 
@@ -1204,7 +1330,7 @@ pub(crate) fn read_psu_status() -> (Option<f64>, Option<bool>, Option<f64>, Opti
     let (bus_v, _current_a, _power_w) = read_power_estimate();
     let bus_v = if bus_v > 0.0 { Some(bus_v) } else { None };
     let attached = read_pd_attached();
-    let detected_ceiling_w = bus_v.map(pd_ceiling_w_for_voltage).filter(|w| w.is_finite());
+    let detected_ceiling_w = bus_v.map(detect_pd_ceiling_w).filter(|w| w.is_finite());
     let override_max_w = load_psu_override_w();
     let base_ceiling = override_max_w
         .or(detected_ceiling_w)
@@ -2280,6 +2406,9 @@ fn run_worker(
     // above) and reapply both after every resume.
     let mut last_applied_pll_freq: [u32; 4] = startup_pll_freq;
     let mut last_applied_voltage_mv: Option<i32> = persisted_tuning.voltage_mv.map(|v| v as i32);
+    // A voltage decrease waiting for the frequency ramp to finish first
+    // -- `(target_mv, queued_at)`. See is_voltage_decrease()'s doc comment.
+    let mut pending_voltage_down: Option<(i32, std::time::Instant)> = None;
     // Temp-target PLL throttle -- see TEMP_TARGET_DEADBAND_C's doc comment.
     // `None` means the feature is off (no automatic frequency changes).
     // Same "autotune wins at startup, full stop" guard as power_target_w
@@ -2374,6 +2503,37 @@ fn run_worker(
                 if fields.len() != 7 {
                     eprintln!("[nano3s] malformed tune directive (want 7 fields): {s}");
                 } else {
+                    // Voltage/frequency order -- see is_voltage_decrease():
+                    // a voltage increase goes before the frequency change,
+                    // a decrease that comes with a frequency change waits
+                    // for it to settle.
+                    let tune_mv: Option<i32> = fields[4].parse::<i32>().ok();
+                    let freq_changing = !fields[0].is_empty();
+                    let defer_voltage = freq_changing
+                        && tune_mv.is_some_and(|mv| is_voltage_decrease(last_applied_voltage_mv, mv));
+                    let voltage_first = !fields[4].is_empty() && !defer_voltage;
+                    let apply_tune_voltage = |last_applied_voltage_mv: &mut Option<i32>,
+                                                  pending_voltage_down: &mut Option<(i32, std::time::Instant)>| {
+                        match fields[4].parse::<i32>() {
+                            Ok(mv) => {
+                                *pending_voltage_down = None;
+                                let rc = unsafe { nano3s_ipc_set_voltage_raw(mv) };
+                                if rc != 0 {
+                                    eprintln!("[nano3s] tuning: nano3s_ipc_set_voltage_raw failed");
+                                } else {
+                                    *last_applied_voltage_mv = Some(mv);
+                                    eprintln!("[nano3s] tuning: SET_VOLTAGE_RAW target_mv={mv} (via dashboard/API)");
+                                }
+                            }
+                            Err(_) => eprintln!("[nano3s] malformed tune voltage field: {s}"),
+                        }
+                    };
+                    if voltage_first {
+                        apply_tune_voltage(&mut last_applied_voltage_mv, &mut pending_voltage_down);
+                    } else if let (true, Some(mv)) = (defer_voltage, tune_mv) {
+                        pending_voltage_down = Some((mv, std::time::Instant::now()));
+                        eprintln!("[nano3s] tuning: voltage decrease to {mv}mV queued until frequency settles");
+                    }
                     if !fields[0].is_empty() {
                         match fields[0..4].iter().map(|f| f.parse::<u32>()).collect::<Result<Vec<u32>, _>>() {
                             Ok(freq) => {
@@ -2391,20 +2551,6 @@ fn run_worker(
                                 }
                             }
                             Err(_) => eprintln!("[nano3s] malformed tune frequency fields: {s}"),
-                        }
-                    }
-                    if !fields[4].is_empty() {
-                        match fields[4].parse::<i32>() {
-                            Ok(mv) => {
-                                let rc = unsafe { nano3s_ipc_set_voltage_raw(mv) };
-                                if rc != 0 {
-                                    eprintln!("[nano3s] tuning: nano3s_ipc_set_voltage_raw failed");
-                                } else {
-                                    last_applied_voltage_mv = Some(mv);
-                                    eprintln!("[nano3s] tuning: SET_VOLTAGE_RAW target_mv={mv} (via dashboard/API)");
-                                }
-                            }
-                            Err(_) => eprintln!("[nano3s] malformed tune voltage field: {s}"),
                         }
                     }
                     if !fields[5].is_empty() {
@@ -2702,7 +2848,7 @@ fn run_worker(
             // Only ever tightens the existing POWER_TARGET_SAFETY_W
             // trip, never loosens it.
             let pd_ceiling_w = psu_override_max_w
-                .unwrap_or_else(|| pd_ceiling_w_for_voltage(last_bus_v));
+                .unwrap_or_else(|| detect_pd_ceiling_w(last_bus_v));
             let effective_safety_w = POWER_TARGET_SAFETY_W.min(pd_ceiling_w - PD_CEILING_MARGIN_W);
             if pd_ceiling_w.is_finite()
                 && last_pd_ceiling_logged_w != Some(pd_ceiling_w)
@@ -2957,12 +3103,22 @@ fn run_worker(
                 if new_freq != last_applied_pll_freq {
                     autotune_candidate = Some(new_freq);
                 }
-                if Some(new_volt as i32) != last_applied_voltage_mv {
-                    let rc = unsafe { nano3s_ipc_set_voltage_raw(new_volt as i32) };
-                    if rc != 0 {
-                        autotune_log("[nano3s] autotune: nano3s_ipc_set_voltage_raw failed".to_string());
+                let new_mv = new_volt as i32;
+                if Some(new_mv) != last_applied_voltage_mv {
+                    if is_voltage_decrease(last_applied_voltage_mv, new_mv) {
+                        // Frequency first, voltage once it has settled --
+                        // applied by the pending-voltage block below.
+                        if pending_voltage_down.map(|(mv, _)| mv) != Some(new_mv) {
+                            pending_voltage_down = Some((new_mv, std::time::Instant::now()));
+                        }
                     } else {
-                        last_applied_voltage_mv = Some(new_volt as i32);
+                        pending_voltage_down = None;
+                        let rc = unsafe { nano3s_ipc_set_voltage_raw(new_mv) };
+                        if rc != 0 {
+                            autotune_log("[nano3s] autotune: nano3s_ipc_set_voltage_raw failed".to_string());
+                        } else {
+                            last_applied_voltage_mv = Some(new_mv);
+                        }
                     }
                 }
             }
@@ -2994,6 +3150,28 @@ fn run_worker(
                     eprintln!("[nano3s] frequency-throttle: nano3s_ipc_set_mode failed");
                 } else {
                     last_applied_pll_freq = new_freq;
+                }
+            }
+
+            // Deferred voltage decrease -- see is_voltage_decrease()'s doc
+            // comment. Applied once every chip's read-back PLL frequency
+            // has ramped down to the commanded one, or after
+            // VOLTAGE_DOWN_SETTLE_TIMEOUT as a fallback.
+            if let Some((mv, since)) = pending_voltage_down {
+                let settled = pll_settled_at_or_below(&st, &last_applied_pll_freq);
+                let timed_out = since.elapsed() >= VOLTAGE_DOWN_SETTLE_TIMEOUT;
+                if settled || timed_out {
+                    let rc = unsafe { nano3s_ipc_set_voltage_raw(mv) };
+                    if rc != 0 {
+                        eprintln!("[nano3s] deferred voltage decrease: nano3s_ipc_set_voltage_raw failed");
+                    } else {
+                        last_applied_voltage_mv = Some(mv);
+                        pending_voltage_down = None;
+                        eprintln!(
+                            "[nano3s] voltage -> {mv}mV after frequency settled{}",
+                            if settled { "" } else { " (timeout fallback)" }
+                        );
+                    }
                 }
             }
 
@@ -3137,5 +3315,103 @@ fn run_worker(
         }
 
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[cfg(test)]
+mod vf_order_tests {
+    use super::*;
+
+    fn status_with(freqs: &[[u16; 4]]) -> Nano3sStatus {
+        let mut st = Nano3sStatus::default();
+        st.chip_count = freqs.len() as u8;
+        for (i, f) in freqs.iter().enumerate() {
+            st.chips[i].pll_freq = *f;
+        }
+        st
+    }
+
+    #[test]
+    fn voltage_decrease_only_when_lower_than_known_current() {
+        assert!(is_voltage_decrease(Some(3704), 3496));
+        assert!(!is_voltage_decrease(Some(3496), 3704));
+        assert!(!is_voltage_decrease(Some(3496), 3496));
+        // Nothing applied yet: never deferred.
+        assert!(!is_voltage_decrease(None, 3392));
+    }
+
+    #[test]
+    fn settled_requires_every_chip_at_or_below_commanded() {
+        let cmd = [380, 400, 420, 440];
+        // Read-back rounds up by ~1.5MHz -- still settled.
+        assert!(pll_settled_at_or_below(&status_with(&[[381, 400, 420, 441]; 12]), &cmd));
+        // One chip still on the old, higher clock.
+        let mut chips = [[381u16, 400, 420, 441]; 12];
+        chips[7] = [400, 420, 440, 460];
+        assert!(!pll_settled_at_or_below(&status_with(&chips), &cmd));
+        // No chips reported: not settled (timeout fallback handles it).
+        assert!(!pll_settled_at_or_below(&status_with(&[]), &cmd));
+    }
+
+    #[test]
+    fn pd_source_capability_decoding_matches_live_charger() {
+        // Values read live 2026-12-01 from a 100W 20V charger.
+        assert_eq!(pd_src_cap_watts(0xb2, 20.0), Some(100.0)); // 20V @ 5.0A
+        assert_eq!(pd_src_cap_watts(0x9e, 15.0), Some(45.0)); // 15V @ 3.0A
+        assert_eq!(pd_src_cap_watts(0x00, 28.0), None); // not offered
+        assert_eq!(pd_src_cap_watts(0x80, 20.0), None); // offered, 0mA
+        // A 65W 20V charger (3.25A -> 0xa0 rounds to 3.2A) is no longer
+        // mistaken for 100W.
+        assert_eq!(pd_src_cap_watts(0xa0, 20.0), Some(64.0));
+    }
+
+    #[test]
+    fn dynamic_extranonce2_coinbase_and_share_construction() {
+        // Ported from IxTechCrypto/mujina.
+        let (tx, _rx) = mpsc::channel(1);
+        let cases: &[(u8, u32, u32, &[u8])] = &[
+            // (en2_size, nonce2, en2_high, expected_en2_bytes)
+            (3, 0x123456, 0, &[0x56, 0x34, 0x12]),
+            (4, 0x12345678, 0, &[0x78, 0x56, 0x34, 0x12]),
+            (6, 0x12345678, 0x00000001, &[0x78, 0x56, 0x34, 0x12, 0x01, 0x00]),
+            (8, 0x12345678, 0x9abcdef0, &[0x78, 0x56, 0x34, 0x12, 0xf0, 0xde, 0xbc, 0x9a]),
+        ];
+        for &(en2_size, nonce2, en2_high, exp_bytes) in cases {
+            let ctx = JobContext {
+                version_base: bitcoin::block::Version::from_consensus(0x20000000),
+                prev_blockhash: bitcoin::BlockHash::all_zeros(),
+                bits: bitcoin::pow::CompactTarget::from_consensus(0x180222f9),
+                coinbase1: vec![0x11; 42],
+                coinbase2: vec![0x22; 42],
+                extranonce1: vec![0xaa, 0xbb, 0xcc, 0xdd],
+                en2_size,
+                en2_high,
+                merkle_branches: vec![bitcoin::TxMerkleNode::all_zeros()],
+                ntime: 1700000000,
+                share_target: bitcoin::pow::Target::MAX,
+                share_tx: tx.clone(),
+                vmask_candidates: [0x20000000; 8],
+            };
+            // The merkle root must hash a coinbase with exactly en2_size
+            // extranonce2 bytes: compare against a hand-built coinbase.
+            let mut cb = vec![0x11u8; 42];
+            cb.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+            cb.extend_from_slice(exp_bytes);
+            cb.extend_from_slice(&[0x22u8; 42]);
+            let leaf = sha256d::Hash::hash(&cb).to_byte_array();
+            let mut combined = [0u8; 64];
+            combined[..32].copy_from_slice(&leaf);
+            let want = sha256d::Hash::hash(&combined).to_byte_array();
+            assert_eq!(
+                compute_merkle_root_for_nonce2(&ctx, nonce2).to_byte_array(),
+                want,
+                "merkle root mismatch for en2_size={en2_size}"
+            );
+
+            let (share, _passed) = verify_and_build_share(&ctx, nonce2, 0x99999999, 0);
+            let share_en2 = share.extranonce2.expect("share must have extranonce2");
+            assert_eq!(share_en2.size(), en2_size, "extranonce2 size mismatch");
+            assert_eq!(Vec::<u8>::from(share_en2), exp_bytes, "serialized bytes mismatch");
+        }
     }
 }
