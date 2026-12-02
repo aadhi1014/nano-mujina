@@ -111,6 +111,13 @@ extern "C" {
 #define PLL_LOCK_MASK						0x20000000u
 #define PLL_LOCK_EN_MASK					0x10000000u
 #define PLL_LOCK_BOTH_MASK				0x60000000u
+/* Big cores per A3197S chip -- the full per-PLL count REG_SS_CORE_DIST
+ * reports when every core sits on one PLL (Canaan reference
+ * A3197S_CORE_COUNT). */
+#define A3197S_CORE_COUNT				152u
+/* Settle time after an SS_CTRL global-PLL switch before the lock
+ * check reads REG_SS_CORE_DIST (Canaan reference: delay_ticks(5)). */
+#define PLL_LOCK_SETTLE_MS				5
 /* PLL control registers, written 0x00000000 once during init. */
 #define REG_PLL_CTRL01					0x3034
 #define REG_PLL_CTRL23					0x3038
@@ -183,15 +190,17 @@ void a3197s_set_uart_baud(uint8_t channel, uint32_t baud);
 void a3197s_select_chip(uint8_t channel, uint16_t chip_addr);
 void a3197s_submit_job(uint8_t miner_id, uint16_t asic_id, uint8_t block);
 void a3197s_pll_apply(uint8_t miner_id, uint16_t asic_id);
+/* Running count of PLL lock-check mismatches in a3197s_pll_apply();
+ * details go to /sharefs/pll_lock.log. */
+extern uint32_t g_pll_lock_fail_count;
 /* Refreshes REG_ROLLTIME only, without touching PLL0-3. */
 void asic_refresh_rolltime(uint8_t miner_id, uint16_t freq3);
 /* Writes the given per-domain PLL frequency values. */
 void asic_apply_pll_freq(uint8_t miner_id, const uint32_t pll_freq[4]);
-/* Blocking PLL ramp: steps domain 0 from init_freq to target_freq in
- * PLL_RAMP_STEP_MHZ increments, one real second apart. Each step,
- * domains 1-3 are set to domain0 + domain_interval*{1,2,3}. Returns
- * once domain0 has reached target_freq exactly. */
-void asic_ramp_pll_freq(uint8_t miner_id, uint16_t init_freq, uint16_t target_freq, uint16_t domain_interval);
+/* Blocking PLL ramp: moves all 4 domains independently from init_freq to
+ * target_freq, at most PLL_RAMP_STEP_MHZ per domain per step, one real
+ * second apart. Returns once every domain has reached its target. */
+void asic_ramp_pll_freq(uint8_t miner_id, const uint32_t init_freq[4], const uint32_t target_freq[4]);
 char *a3197s_get_chipid(uint8_t channel);
 int a3197s_init_chain(uint8_t miner_id);
 int a3197s_set_reg(uint8_t channel, uint32_t addr, uint32_t value);
