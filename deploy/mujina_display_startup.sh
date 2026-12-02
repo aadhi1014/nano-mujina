@@ -9,6 +9,12 @@
 # script only supervises the Linux-side processes.
 APP=/mntapp/release/linux/app
 
+# Firmware-update rollback check (deploy/update_guard.sh): no-op unless the
+# last firmware upload is still unconfirmed, in which case it waits for a
+# healthy miner and restores the previous binaries if it never gets one.
+# Started before anything else so its timeout covers the whole bring-up.
+[ -x $APP/update_guard.sh ] && $APP/update_guard.sh &
+
 # Wait for wlan0 to have an address before trying to reach the pool --
 # up to 60s, matching this project's other network-dependent bringup
 # scripts.

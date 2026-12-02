@@ -119,12 +119,12 @@
   </div>
 
   <div class="warn-banner">
-    <b>One-step, no confirmation.</b> Uploading a bundle here swaps in whatever it contains and reboots the device immediately — there's no separate "apply" click. The upload is checked for a valid ELF header (and, for mujina-minerd, the <code>nano3s</code> feature symbols) before anything is written, but a working build that's simply wrong for this hardware can still be uploaded. Mining stops for a couple of minutes while it reboots.
+    <b>One-step, no confirmation.</b> Uploading a bundle here swaps in whatever it contains and reboots the device immediately — there's no separate "apply" click. The upload is checked for a valid ELF header (and, for mujina-minerd, the <code>nano3s</code> feature symbols) before anything is written, but a working build that's simply wrong for this hardware can still be uploaded. Mining stops for a couple of minutes while it reboots. <b>Automatic rollback:</b> the previous binaries are kept, and if the miner isn't back up and talking to the hash chain within 5 minutes, the device restores them and reboots again on its own.
   </div>
 
   <div class="sec">Update Firmware<span class="sec-sub">one bundle file, one reboot</span></div>
   <div class="card">
-    <p class="hint">Build the bundle on the command line with <code>rtos_core/tools/pack_firmware_bundle.py</code> (either or both of <code>--mujina-minerd</code> / <code>--harness</code>), then pick the resulting <code>.bin</code> file here. Only a file starting with the <code>MJBUNDL1</code> bundle header is accepted.</p>
+    <p class="hint">Build the bundle on the command line with <code>rtos_core/tools/pack_firmware_bundle.py</code> (any of <code>--mujina-minerd</code> / <code>--harness</code> / <code>--rtos-core</code>), then pick the resulting <code>.bin</code> file here. Only a file starting with the <code>MJBUNDL1</code> or <code>MJBUNDL2</code> bundle header is accepted.</p>
     <div class="filerow">
       <input type="file" id="bundleFile" accept=".bin">
       <button class="btn danger" id="uploadBundle">Upload &amp; Apply</button>
@@ -172,14 +172,15 @@ async function pollForReboot(msg, btn) {
   btn.disabled = false;
 }
 
-// Bundle files start with the 8-byte MJBUNDL1 magic (see pack_firmware_bundle.py /
-// post_firmware_bundle in v0.rs) -- check it client-side so a wrong file gets a
-// friendly error instead of just a server rejection.
-const BUNDLE_MAGIC = 'MJBUNDL1';
+// Bundle files start with an 8-byte MJBUNDL1/MJBUNDL2 magic (see
+// pack_firmware_bundle.py / parse_firmware_bundle in v0.rs) -- check it
+// client-side so a wrong file gets a friendly error instead of just a server
+// rejection.
+const BUNDLE_MAGICS = ['MJBUNDL1', 'MJBUNDL2'];
 
 async function looksLikeBundle(file) {
   const head = new Uint8Array(await file.slice(0, 8).arrayBuffer());
-  return new TextDecoder().decode(head) === BUNDLE_MAGIC;
+  return BUNDLE_MAGICS.includes(new TextDecoder().decode(head));
 }
 
 async function uploadBundle() {
@@ -188,7 +189,7 @@ async function uploadBundle() {
   if (!file) { msg.textContent = 'pick a bundle file first'; msg.className = 'msg'; return; }
 
   if (!(await looksLikeBundle(file))) {
-    msg.textContent = `"${file.name}" doesn't start with the MJBUNDL1 bundle header -- build one with pack_firmware_bundle.py`;
+    msg.textContent = `"${file.name}" doesn't start with an MJBUNDL1/MJBUNDL2 bundle header -- build one with pack_firmware_bundle.py`;
     msg.className = 'msg err';
     return;
   }

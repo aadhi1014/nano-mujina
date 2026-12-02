@@ -962,8 +962,62 @@ fn firmware_target_path(target: &str) -> Option<(&'static str, &'static str)> {
     match target {
         "mujina-minerd" => Some(("/data/mujina-minerd", "/data")),
         "harness" => Some(("/mntapp/release/linux/app/mujina_test_harness", "/mntapp")),
+        // Big-core (RT-Smart) firmware; /sharefs is a symlink to
+        // /mntapp/release/rtt. Loaded by the big core at boot.
+        "rtos_core" => Some(("/mntapp/release/rtt/rtos_core.elf", "/mntapp")),
         _ => None,
     }
+}
+
+/// Marker read by `deploy/update_guard.sh` at boot: while it exists, the
+/// update listed in it is unconfirmed and gets rolled back to each
+/// `<path>.prev` unless the miner comes up healthy. Format: `boots=N`,
+/// then one live path per line.
+const UPDATE_PENDING_PATH: &str = "/data/update_pending";
+
+/// Refuse a new upload while the previous one is still unconfirmed:
+/// applying it would turn the unverified binary into `<path>.prev`, the
+/// copy the rollback falls back to.
+fn ensure_no_pending_update() -> Result<(), (StatusCode, String)> {
+    if std::path::Path::new(UPDATE_PENDING_PATH).exists() {
+        return Err((
+            StatusCode::CONFLICT,
+            "the previous firmware update is still being verified (or rolling back) -- wait a few \
+             minutes for it to finish, then upload again"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Swaps staged `<live>.new` files into place, keeping each current binary
+/// as `<live>.prev` (the rollback point), then writes the update-pending
+/// marker so `update_guard.sh` verifies the result on the next boot.
+fn apply_staged_firmware(targets: &[&'static str]) -> Result<(), (StatusCode, String)> {
+    let mut applied = Vec::new();
+    for target in targets {
+        let (live_path, _) = firmware_target_path(target).expect("validated before staging");
+        let prev = format!("{live_path}.prev");
+        if std::path::Path::new(live_path).exists() {
+            std::fs::rename(live_path, &prev).map_err(|e| {
+                (StatusCode::INTERNAL_SERVER_ERROR, format!("{target}: failed to keep {live_path} as {prev}: {e}"))
+            })?;
+        }
+        std::fs::rename(format!("{live_path}.new"), live_path).map_err(|e| {
+            // Put the previous binary back so the device still boots.
+            let _ = std::fs::rename(&prev, live_path);
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("{target}: staged but failed to swap in {live_path}: {e}"))
+        })?;
+        applied.push(live_path);
+    }
+    let marker = format!("boots=0\n{}\n", applied.join("\n"));
+    if let Err(e) = std::fs::write(UPDATE_PENDING_PATH, marker) {
+        // The update is already applied; without the marker it just isn't
+        // auto-verified. Log rather than fail the request.
+        eprintln!("[firmware] couldn't write {UPDATE_PENDING_PATH} ({e}) -- automatic rollback is off for this update");
+    }
+    let _ = std::process::Command::new("sync").status();
+    Ok(())
 }
 
 /// Free space on `mount_point`, in bytes, via `df -k` -- no new crate
@@ -999,17 +1053,24 @@ fn free_space_bytes(mount_point: &str) -> Option<u64> {
 /// because a fresh boot is the only state this endpoint has actually
 /// verified working). There is no confirmation step -- a successful
 /// upload commits to applying it.
+///
+/// Automatic rollback: the replaced binary is kept as `<path>.prev` and
+/// `/data/update_pending` is written; `deploy/update_guard.sh` restores the
+/// `.prev` copies and reboots if the miner isn't healthy (IPC connected,
+/// chain enumerated) within 5 minutes of boot. A new upload is refused
+/// with 409 while that check is still running.
 #[utoipa::path(
     post,
     path = "/firmware/{target}",
     tag = "miner",
     params(
-        ("target" = String, Path, description = "\"mujina-minerd\" or \"harness\""),
+        ("target" = String, Path, description = "\"mujina-minerd\", \"harness\" or \"rtos_core\""),
     ),
     request_body(content = Vec<u8>, content_type = "application/octet-stream"),
     responses(
         (status = OK, description = "Binary swapped in, reboot initiated", body = FirmwareUploadResponse),
         (status = BAD_REQUEST, description = "Unknown target, empty/oversized body, bad ELF magic, or (mujina-minerd) missing nano3s feature symbols"),
+        (status = CONFLICT, description = "The previous update is still being verified"),
         (status = INSUFFICIENT_STORAGE, description = "Not enough free space on the target partition"),
         (status = INTERNAL_SERVER_ERROR, description = "Write or rename failed"),
     ),
@@ -1018,9 +1079,14 @@ async fn post_firmware_upload(
     Path(target): Path<String>,
     body: Bytes,
 ) -> Result<Json<FirmwareUploadResponse>, (StatusCode, String)> {
-    let live_path = validate_and_stage_firmware(&target, &body)?;
-    std::fs::rename(&format!("{live_path}.new"), &live_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to swap in {live_path}: {e}")))?;
+    ensure_no_pending_update()?;
+    validate_and_stage_firmware(&target, &body)?;
+    let name: &'static str = match target.as_str() {
+        "mujina-minerd" => "mujina-minerd",
+        "harness" => "harness",
+        _ => "rtos_core", // validate_and_stage_firmware rejected anything else
+    };
+    apply_staged_firmware(&[name])?;
 
     let size = body.len();
     schedule_reboot();
@@ -1042,7 +1108,7 @@ async fn post_firmware_upload(
 /// leaving the pair mismatched. Returns the live path on success.
 fn validate_and_stage_firmware(target: &str, body: &[u8]) -> Result<String, (StatusCode, String)> {
     let Some((live_path, mount_point)) = firmware_target_path(target) else {
-        return Err((StatusCode::BAD_REQUEST, format!("unknown target {target:?} (want \"mujina-minerd\" or \"harness\")")));
+        return Err((StatusCode::BAD_REQUEST, format!("unknown target {target:?} (want \"mujina-minerd\", \"harness\" or \"rtos_core\")")));
     };
 
     if body.len() < FIRMWARE_MIN_UPLOAD_BYTES {
@@ -1053,6 +1119,12 @@ fn validate_and_stage_firmware(target: &str, body: &[u8]) -> Result<String, (Sta
     }
     if body.len() < 4 || &body[0..4] != b"\x7fELF" {
         return Err((StatusCode::BAD_REQUEST, format!("{target}: not an ELF binary (bad magic)")));
+    }
+    if target == "rtos_core" && !body.windows(b"rtos_core Stage 0 hello".len()).any(|w| w == b"rtos_core Stage 0 hello") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("{target}: this ELF doesn't look like rtos_core.elf (no \"rtos_core Stage 0 hello\" string)"),
+        ));
     }
     if target == "mujina-minerd" {
         let has_nano3s_symbols = body.windows(b"nano3s_ipc_".len()).any(|w| w == b"nano3s_ipc_");
@@ -1066,6 +1138,12 @@ fn validate_and_stage_firmware(target: &str, body: &[u8]) -> Result<String, (Sta
             ));
         }
     }
+
+    // The current binary is confirmed good (ensure_no_pending_update), so
+    // the older rollback copy and any rolled-back failure can go -- frees
+    // room for the upload on these small UBIFS partitions.
+    let _ = std::fs::remove_file(format!("{live_path}.prev"));
+    let _ = std::fs::remove_file(format!("{live_path}.failed"));
 
     let needed = body.len() as u64 + FIRMWARE_FREE_SPACE_MARGIN_BYTES;
     match free_space_bytes(mount_point) {
@@ -1107,25 +1185,40 @@ fn schedule_reboot() {
     });
 }
 
-/// Parses a `POST /firmware/bundle` body into its (up to 2) sections.
+/// Sections of a firmware bundle; `None` = not included.
+#[derive(Debug, Default, PartialEq)]
+struct FirmwareBundle<'a> {
+    mujina_minerd: Option<&'a [u8]>,
+    harness: Option<&'a [u8]>,
+    rtos_core: Option<&'a [u8]>,
+}
+
+/// Parses a `POST /firmware/bundle` body into its sections.
 ///
-/// Format (chosen to avoid pulling in a tar/zip crate for two files):
-/// 8-byte magic `b"MJBUNDL1"`, then for each of mujina-minerd and harness
-/// in that fixed order: a 4-byte little-endian length followed by that
-/// many bytes (length 0 means "not included in this bundle" -- the
-/// bundle only needs to touch one binary if that's all the caller wants
-/// to change, while still going through the single-reboot bundle path).
+/// Format (chosen to avoid pulling in a tar/zip crate for a few files):
+/// 8-byte magic, then for each section in a fixed order a 4-byte
+/// little-endian length followed by that many bytes (length 0 means "not
+/// included in this bundle" -- a bundle only needs to touch the binaries
+/// the caller wants to change, while still going through the
+/// single-reboot bundle path).
+///
+/// - `MJBUNDL1`: mujina-minerd, harness.
+/// - `MJBUNDL2`: mujina-minerd, harness, rtos_core.
+///
 /// See `pack_firmware_bundle.py` for the matching packer.
-fn parse_firmware_bundle(body: &[u8]) -> Result<(Option<&[u8]>, Option<&[u8]>), (StatusCode, String)> {
-    const MAGIC: &[u8] = b"MJBUNDL1";
+fn parse_firmware_bundle(body: &[u8]) -> Result<FirmwareBundle<'_>, (StatusCode, String)> {
     let bad = |msg: &str| (StatusCode::BAD_REQUEST, format!("malformed bundle: {msg}"));
 
-    if body.len() < MAGIC.len() || &body[..MAGIC.len()] != MAGIC {
-        return Err(bad("bad magic (expected \"MJBUNDL1\") -- build the bundle with pack_firmware_bundle.py, don't concatenate the binaries by hand"));
-    }
-    let mut cursor = MAGIC.len();
-    let mut sections = [None, None];
-    for section in sections.iter_mut() {
+    let nsections = match body.get(..8) {
+        Some(b"MJBUNDL1") => 2,
+        Some(b"MJBUNDL2") => 3,
+        _ => {
+            return Err(bad("bad magic (expected \"MJBUNDL1\" or \"MJBUNDL2\") -- build the bundle with pack_firmware_bundle.py, don't concatenate the binaries by hand"));
+        }
+    };
+    let mut cursor = 8;
+    let mut sections: [Option<&[u8]>; 3] = [None, None, None];
+    for section in sections.iter_mut().take(nsections) {
         let Some(len_bytes) = body.get(cursor..cursor + 4) else {
             return Err(bad("truncated -- missing a length field"));
         };
@@ -1139,11 +1232,11 @@ fn parse_firmware_bundle(body: &[u8]) -> Result<(Option<&[u8]>, Option<&[u8]>), 
             cursor += len;
         }
     }
-    let [mujina_minerd, harness] = sections;
-    if mujina_minerd.is_none() && harness.is_none() {
-        return Err(bad("both sections empty -- nothing to apply"));
+    let [mujina_minerd, harness, rtos_core] = sections;
+    if mujina_minerd.is_none() && harness.is_none() && rtos_core.is_none() {
+        return Err(bad("every section is empty -- nothing to apply"));
     }
-    Ok((mujina_minerd, harness))
+    Ok(FirmwareBundle { mujina_minerd, harness, rtos_core })
 }
 
 /// Upload one file that updates mujina-minerd and/or the harness in a
@@ -1165,30 +1258,30 @@ fn parse_firmware_bundle(body: &[u8]) -> Result<(Option<&[u8]>, Option<&[u8]>), 
     responses(
         (status = OK, description = "All included binaries swapped in, reboot initiated", body = FirmwareBundleResponse),
         (status = BAD_REQUEST, description = "Malformed bundle, or a section failed the same checks the single-target endpoint runs"),
+        (status = CONFLICT, description = "The previous update is still being verified"),
         (status = INSUFFICIENT_STORAGE, description = "Not enough free space for one of the included binaries"),
         (status = INTERNAL_SERVER_ERROR, description = "Write, chmod, or rename failed"),
     ),
 )]
 async fn post_firmware_bundle(body: Bytes) -> Result<Json<FirmwareBundleResponse>, (StatusCode, String)> {
-    let (mujina_minerd, harness) = parse_firmware_bundle(&body)?;
+    ensure_no_pending_update()?;
+    let bundle = parse_firmware_bundle(&body)?;
 
     // Validate + stage everything first; only rename (apply) once every
     // included section has staged successfully.
     let mut staged: Vec<&'static str> = Vec::new();
-    if let Some(data) = mujina_minerd {
-        validate_and_stage_firmware("mujina-minerd", data)?;
-        staged.push("mujina-minerd");
-    }
-    if let Some(data) = harness {
-        validate_and_stage_firmware("harness", data)?;
-        staged.push("harness");
+    for (target, data) in [
+        ("mujina-minerd", bundle.mujina_minerd),
+        ("harness", bundle.harness),
+        ("rtos_core", bundle.rtos_core),
+    ] {
+        if let Some(data) = data {
+            validate_and_stage_firmware(target, data)?;
+            staged.push(target);
+        }
     }
 
-    for target in &staged {
-        let (live_path, _) = firmware_target_path(target).expect("validated above");
-        std::fs::rename(&format!("{live_path}.new"), live_path)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{target}: staged but failed to swap in {live_path}: {e}")))?;
-    }
+    apply_staged_firmware(&staged)?;
 
     schedule_reboot();
 
@@ -1300,4 +1393,48 @@ async fn get_source(
         .cloned()
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
+}
+
+#[cfg(test)]
+mod firmware_bundle_tests {
+    use super::*;
+
+    fn section(data: &[u8]) -> Vec<u8> {
+        let mut v = (data.len() as u32).to_le_bytes().to_vec();
+        v.extend_from_slice(data);
+        v
+    }
+
+    #[test]
+    fn v1_bundle_still_parses() {
+        let mut b = b"MJBUNDL1".to_vec();
+        b.extend(section(b"minerd"));
+        b.extend(section(b""));
+        let got = parse_firmware_bundle(&b).unwrap();
+        assert_eq!(got, FirmwareBundle { mujina_minerd: Some(b"minerd"), harness: None, rtos_core: None });
+    }
+
+    #[test]
+    fn v2_bundle_carries_rtos_core() {
+        let mut b = b"MJBUNDL2".to_vec();
+        b.extend(section(b"minerd"));
+        b.extend(section(b""));
+        b.extend(section(b"rtos"));
+        let got = parse_firmware_bundle(&b).unwrap();
+        assert_eq!(got, FirmwareBundle { mujina_minerd: Some(b"minerd"), harness: None, rtos_core: Some(b"rtos") });
+    }
+
+    #[test]
+    fn rejects_empty_truncated_and_bad_magic() {
+        let mut empty = b"MJBUNDL2".to_vec();
+        for _ in 0..3 {
+            empty.extend(section(b""));
+        }
+        assert!(parse_firmware_bundle(&empty).is_err());
+        let mut trunc = b"MJBUNDL2".to_vec();
+        trunc.extend_from_slice(&100u32.to_le_bytes());
+        trunc.extend_from_slice(b"short");
+        assert!(parse_firmware_bundle(&trunc).is_err());
+        assert!(parse_firmware_bundle(b"MJBUNDL9xxxxxxxx").is_err());
+    }
 }
