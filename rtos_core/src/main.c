@@ -358,8 +358,10 @@ static int run_stage1_enum(void)
  * stay in WORK mode and never touch the CONFIG/WORK relay, so a
  * timeout here has no relay state to restore.
  */
-#define STAGE2_UART_CHANNEL 2
-#define STAGE2_CHIP_COUNT 12
+/* Board-specific: Nano3s = UART ch2 (/dev/uart3), 12 chips;
+ * Avalon Q = UART ch0 (/dev/uart1), 160 chips. See board_config.h. */
+#define STAGE2_UART_CHANNEL ASIC_UART_CHANNEL
+#define STAGE2_CHIP_COUNT ASIC_CHIP_COUNT
 #define STAGE2_TIMEOUT_SEC 5
 
 struct pvt_sweep_result {
@@ -1620,7 +1622,13 @@ static volatile int g_stage6_persist_paused;
 
 /* stage6_worker()'s mining loop runs unbounded (for(;;)), exiting only on
  * a real condition (wrong_peer). Progress is tracked via
- * g_stage6_last_progress for the heartbeat watchdog below. */
+ * g_stage6_last_progress for the heartbeat watchdog below.
+ * Stored in MONOTONIC seconds (monotonic_ms()/1000), NOT time(NULL):
+ * the device boots with the clock at 1970 and ntpd steps it forward by
+ * decades a few seconds in. A CLOCK_REALTIME stamp made pre-step and
+ * compared post-step yields a ~1.7e9s delta that instantly trips the
+ * stall bound -> false _exit(3) before enum ever runs. Monotonic time
+ * is immune to the NTP step. */
 static volatile time_t g_stage6_last_progress;
 /* Stall bound for the heartbeat watchdog. */
 #define STAGE6_STALL_SEC 900
@@ -1888,7 +1896,7 @@ static void *stage6_worker(void *arg)
 		"error (wrong_peer) or the process exits (ipc_id=%d)\n", ctx->ipc_id);
 	fflush(ctx->fp);
 
-	g_stage6_last_progress = time(NULL);
+	g_stage6_last_progress = monotonic_ms() / 1000;
 	next_status_time = time(NULL); /* send one right away */
 	next_rolltime_refresh_ms = monotonic_ms() + STAGE6_ROLLTIME_REFRESH_MS;
 	next_autotune_check_ms = monotonic_ms() + STAGE6_AUTOTUNE_CHECK_MS;
@@ -1902,7 +1910,7 @@ static void *stage6_worker(void *arg)
 		    have_new_voltage_raw = 0, have_new_spdlog_reset = 0, wrong_peer;
 		uint16_t chip;
 
-		g_stage6_last_progress = time(NULL);
+		g_stage6_last_progress = monotonic_ms() / 1000;
 
 		pthread_mutex_lock(&ctx->lock);
 		wrong_peer = ctx->wrong_peer;
@@ -2035,21 +2043,15 @@ static void *stage6_worker(void *arg)
 		/* Live voltage tuning, applied at runtime via IPC_MSG_SET_VOLTAGE_RAW. */
 		if (have_new_voltage_raw) {
 			struct ipc_set_voltage volt_req;
-			/* Sized to K_IPCMSG_MAX_CONTENT_LEN -- see the rbuf comment
-			 * near stage5_worker()'s HELLO/STATUS reply above for why a
-			 * fixed size smaller than the real wire ceiling keeps
-			 * needing to grow. */
-			uint8_t rbuf[K_IPCMSG_MAX_CONTENT_LEN];
-			uint16_t reply_len = 0;
-			int32_t ret_val = 0;
 			int rc2;
 
 			volt_req.target_mv = voltage_raw_copy;
-			rc2 = ipc_link_send_sync(ctx->ipc_id, IPC_MSG_SET_VOLTAGE, &volt_req, sizeof(volt_req),
-				rbuf, sizeof(rbuf), &reply_len, &ret_val, 5000);
-			fprintf(ctx->fp, "applied SET_VOLTAGE_RAW(%dmV) send_sync rc=%d ret_val=%d "
-				"reply_len=%u (debug override)\n",
-				volt_req.target_mv, rc2, ret_val, (unsigned)reply_len);
+			/* Fire-and-forget: identical no-op SET_VOLTAGE as the bring-up
+			 * path (PSU driven over i2c-2). A blocking send_sync here would
+			 * freeze the mining loop on every live voltage tune. */
+			rc2 = ipc_link_send_only(ctx->ipc_id, IPC_MSG_SET_VOLTAGE, &volt_req, sizeof(volt_req));
+			fprintf(ctx->fp, "applied SET_VOLTAGE_RAW(%dmV) send_only rc=%d (debug override)\n",
+				volt_req.target_mv, rc2);
 			fflush(ctx->fp);
 			ctx->last_applied_voltage_mv = (uint32_t)volt_req.target_mv;
 		}
@@ -2299,6 +2301,12 @@ static void *stage6_worker(void *arg)
 			}
 
 			st.asics_total = STAGE6_CHIP_COUNT;
+			/* Recompute ghsmm from this cycle's per-chip PLL core counts
+			 * (read into g_get_pllcnt by the loop above) so the dashboard
+			 * hashrate stays live even when the SmartSpeed log window never
+			 * validates -- otherwise get_ghsmm() returns 0 and the info page
+			 * shows empty (see asic_recompute_ghsmm() in asic_telemetry.c). */
+			asic_recompute_ghsmm();
 			st.ghsmm = get_ghsmm();
 			st.spd_dh = (float)get_spd_dh();
 			st.ghsspd = get_ghsspd();
@@ -2475,28 +2483,70 @@ static int stage6_bounded(struct stage6_ctx **out)
 
 	/* gpio_asic_rst_init() puts ASIC_RST_PIN into GPIO_DM_OUTPUT mode;
 	 * without it, gpio_asic_rst_assert()/deassert() below write to a
-	 * pin that was never configured as an output. */
+	 * pin that was never configured as an output. Done once; the RST
+	 * pulse itself is repeated per enum attempt in the retry loop below. */
 	gpio_asic_rst_init();
-	gpio_asic_rst_deassert();
-	delay_ms(5);
-	gpio_asic_rst_assert();
-	delay_ms(10);
-	gpio_asic_rst_deassert();
-	delay_ms(100);
 
-	uart_init(STAGE6_UART_CHANNEL, UART_DEFAULT_BAUD_RATE);
-
-	/* Enum must run before a3197s_init_chain()'s broadcast CFG/ECC/PVT-init,
-	 * since a broadcast (0x3FF) sent before the chain is enumerated
-	 * only reaches chip 0 -- downstream chips only begin relaying UART
-	 * traffic once they've received their own address via enum. */
+	/* Enum-retry loop (fixes the intermittent warm-reboot 0/160).
+	 *
+	 * The A3197S chain enum is a single UART_INIT broadcast + readback.
+	 * On a warm reboot the 24V rail may not be fully settled at the
+	 * instant of the first attempt, so the chips latch a bad PLL/UART
+	 * state and come up silent -> a3197s_enumerate() returns 0 (or a
+	 * short count). Historically this ran EXACTLY ONCE with no retry, so
+	 * a single mistimed attempt left the whole run dead at ~63W with no
+	 * recovery (observed 2026-12-09: run A got 160/160, run B 0/160, same
+	 * build). Here we re-pulse RST + re-enumerate up to STAGE6_ENUM_RETRIES
+	 * times, keep the best count, and stop as soon as the full chain
+	 * (STAGE6_CHIP_COUNT) answers. Each retry adds an extra settle so a
+	 * marginally-slow rail gets more time before the next POR.
+	 *
+	 * Enum must run before a3197s_init_chain()'s broadcast CFG/ECC/PVT-init,
+	 * since a broadcast (0x3FF) sent before the chain is enumerated only
+	 * reaches chip 0 -- downstream chips only begin relaying UART traffic
+	 * once they've received their own address via enum. */
 	{
-		uint32_t reenum_count = a3197s_enumerate(STAGE6_UART_CHANNEL);
+		const int STAGE6_ENUM_RETRIES = 5;
+		uint32_t best_count = 0;
+		int attempt;
 
-		fprintf(ctx->fp, "stage6: post-reset re-enum chip_count=%u\n", reenum_count);
+		for (attempt = 1; attempt <= STAGE6_ENUM_RETRIES; attempt++) {
+			uint32_t reenum_count;
+
+			/* Extra settle before re-pulsing on a retry, to give a
+			 * marginally-slow 24V rail more time to stabilize. */
+			if (attempt > 1)
+				delay_ms(400);
+
+			gpio_asic_rst_deassert();
+			delay_ms(5);
+			gpio_asic_rst_assert();
+			delay_ms(10);
+			gpio_asic_rst_deassert();
+			delay_ms(100);
+
+			uart_init(STAGE6_UART_CHANNEL, UART_DEFAULT_BAUD_RATE);
+
+			reenum_count = a3197s_enumerate(STAGE6_UART_CHANNEL);
+			fprintf(ctx->fp, "stage6: post-reset re-enum attempt %d/%d chip_count=%u\n",
+				attempt, STAGE6_ENUM_RETRIES, reenum_count);
+			fflush(ctx->fp);
+
+			if (reenum_count > best_count && reenum_count <= STAGE6_CHIP_COUNT)
+				best_count = reenum_count;
+
+			if (best_count == STAGE6_CHIP_COUNT)
+				break;
+		}
+
+		/* Preserve the original fallback: if every attempt returned 0,
+		 * chip_count keeps its prior default (STAGE6_CHIP_COUNT). */
+		if (best_count > 0)
+			chip_count = best_count;
+		fprintf(ctx->fp, "stage6: enum settled chip_count=%u (target %u)%s\n",
+			chip_count, (uint32_t)STAGE6_CHIP_COUNT,
+			(best_count == STAGE6_CHIP_COUNT) ? " FULL" : " PARTIAL/RETRIES-EXHAUSTED");
 		fflush(ctx->fp);
-		if (reenum_count > 0 && reenum_count <= STAGE6_CHIP_COUNT)
-			chip_count = reenum_count;
 	}
 
 	a3197s_init_chain(STAGE6_UART_CHANNEL);
@@ -2578,10 +2628,6 @@ static int stage6_bounded(struct stage6_ctx **out)
 	 * is otherwise left at whatever value it last had. */
 	{
 		struct ipc_set_voltage volt_req;
-		/* Sized to K_IPCMSG_MAX_CONTENT_LEN. */
-		uint8_t rbuf[K_IPCMSG_MAX_CONTENT_LEN];
-		uint16_t reply_len = 0;
-		int32_t ret_val = 0;
 		int rc2;
 
 		/* 3496mV pairs with nano3s.rs's LOW-mode frequency
@@ -2593,10 +2639,20 @@ static int stage6_bounded(struct stage6_ctx **out)
 		 * production value for voltage; revert nano3s.rs's
 		 * frequency table instead if MED mode (338-398MHz) is preferred. */
 		volt_req.target_mv = 3496;
-		rc2 = ipc_link_send_sync(ctx->ipc_id, IPC_MSG_SET_VOLTAGE, &volt_req, sizeof(volt_req),
-			rbuf, sizeof(rbuf), &reply_len, &ret_val, 5000);
-		fprintf(ctx->fp, "stage6: SET_VOLTAGE(%dmV) send_sync rc=%d ret_val=%d reply_len=%u\n",
-			volt_req.target_mv, rc2, ret_val, (unsigned)reply_len);
+		/* FIRE-AND-FORGET (was ipc_link_send_sync, which HUNG the whole
+		 * bring-up). On the Avalon Q, IPC_MSG_SET_VOLTAGE is a no-op: the PSU
+		 * is driven over i2c-2 by the launcher/qpsu, and the minerd shim
+		 * ACKs it as "no-op; PSU on i2c-2 driven by qpsu". The blocking
+		 * send_sync here never returned (kd_ipcmsg_send_sync did not honor its
+		 * 5s timeout), so stage6_worker() was never spawned and NO nonces ever
+		 * flowed -- enum 160/160, hashrate=--, ipc6.log frozen at
+		 * "post-TARGETH write" for the whole run (diagnosed 2026-12-09, clean
+		 * 150s capture). send_only never blocks, so bring-up always reaches the
+		 * mining loop. Restores the historical "SET_VOLTAGE fire-and-forget"
+		 * behavior (doc section 7, the hashing build md5 3237139f). */
+		rc2 = ipc_link_send_only(ctx->ipc_id, IPC_MSG_SET_VOLTAGE, &volt_req, sizeof(volt_req));
+		fprintf(ctx->fp, "stage6: SET_VOLTAGE(%dmV) send_only (fire-and-forget) rc=%d\n",
+			volt_req.target_mv, rc2);
 		fflush(ctx->fp);
 
 		/* Track what we commanded, same
@@ -2646,7 +2702,7 @@ static void *stage6_hard_watchdog(void *unused)
 	 * progress for STAGE6_STALL_SEC. */
 	for (;;) {
 		delay_ms(5000);
-		if (time(NULL) - g_stage6_last_progress < STAGE6_STALL_SEC)
+		if (monotonic_ms() / 1000 - g_stage6_last_progress < STAGE6_STALL_SEC)
 			continue;
 
 		{
@@ -2684,7 +2740,7 @@ static int run_stage6_ipc_mining(void)
 	 * --ipc6loop). */
 	/* Stamped here, before the connect attempt starts, so the
 	 * watchdog's budget covers the connect handshake too. */
-	g_stage6_last_progress = time(NULL);
+	g_stage6_last_progress = monotonic_ms() / 1000;
 
 	if (pthread_create(&watchdog_tid, NULL, stage6_hard_watchdog, NULL) == 0)
 		pthread_detach(watchdog_tid);
@@ -3994,6 +4050,23 @@ int main(int argc, char **argv)
 	int safeidle = 0;
 
 	disable_kernel_watchdog();
+
+	/* Assert the ASIC chain reset (GPIO2, active-high) as the very first
+	 * thing the process does, BEFORE any stage runs and before the
+	 * harness connects / power-cycles the 24V rail. This holds the chips
+	 * in reset while the rail ramps, reproducing the one condition that
+	 * makes a cold boot enumerate reliably: on a cold boot the GPIO2 iomux
+	 * pull-up holds RST HIGH throughout the power ramp. On a WARM reboot
+	 * the K230 GPIO bank retains its previous state (GPIO2 driven LOW =
+	 * chips running), so without this the chips power-ramp un-reset and
+	 * latch a bad PLL/UART state, making a3197s_enumerate() return 0.
+	 * "RST high by default": every stage that wants the chain running
+	 * (safeidle excepted) deasserts it in its own bring-up pulse, after
+	 * the rail has settled. gpio_init() is idempotent, so the later
+	 * per-stage gpio_init()/gpio_asic_rst_init() calls are harmless. */
+	gpio_init(HBOARD_COUNT);
+	gpio_asic_rst_init();
+	gpio_asic_rst_assert();
 
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--safeidle"))

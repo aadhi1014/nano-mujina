@@ -23,6 +23,14 @@ OUT ?= build/rtos_core.elf
 # re-tested without it -- leave enabled until that's verified.
 CFLAGS := -mcmodel=medany -march=rv64imafdcv -mabi=lp64d -fms-extensions -Wall -Wextra -O0 -gdwarf-2 -n --static
 CPPFLAGS := -Iinclude -Iinclude/sdk
+
+# Board selection: BOARD=nano3s (default) or BOARD=q (Avalon Q).
+# The Q differs in ASIC reset pin (GPIO2), chain UART (/dev/uart1) and chip
+# count (160); see include/board_config.h and docs/AVALON_Q_HW.md.
+BOARD ?= nano3s
+ifeq ($(BOARD),q)
+CPPFLAGS += -DBOARD_AVALON_Q
+endif
 # vendor/sdk_libs and vendor/sdk_resource/lib (libipcmsg.a, libipcmsg_slave.a,
 # libdatafifo.a, librtthread.a, libsys.a) are compiled static libraries from
 # Canaan Bright Sight's K230 SDK -- not included in this repo. Get them by

@@ -253,6 +253,10 @@ int a3197s_get_reg_ex(uint8_t channel, uint32_t addr, uint32_t *out);
 int asic_set_noncemask(uint8_t channel, uint32_t nonce_mask);
 uint32_t get_ghsmm(void);
 uint32_t get_ghsspd(void);
+/* Recomputes ghsmm from per-chip PLL core counts and publishes it; call every
+ * STATUS cycle so the dashboard hashrate stays live even when the SmartSpeed
+ * log window never validates (see asic_telemetry.c). */
+void asic_recompute_ghsmm(void);
 double get_spd_dh(void);
 
 #ifdef __cplusplus

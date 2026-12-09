@@ -23,33 +23,48 @@ typedef struct {
         unsigned short value;
 } gpio_ioctl_arg_t;
 
-/* Control-board relay outputs (RO0-RO3), by GPIO number. */
+#if BOARD_HAS_CONFIG_WORK_RELAY
+/* Control-board relay outputs (RO0-RO3), by GPIO number (Nano3s). */
 static const int relay_pins[4] = { 2, 3, 4, 5 };
+#endif
 
 static int gpio_dev_fd = -1;
 
 void gpio_init(uint8_t cnt)
 {
-        gpio_ioctl_arg_t arg;
-        int i;
-
-        gpio_dev_fd = open("/dev/gpio", O_RDWR);
+        /* Idempotent: /dev/gpio is opened once and the fd kept. Repeated
+         * calls (the early reset-assert in main() plus each stage's own
+         * bring-up) must not reopen and leak the previous descriptor. */
+        if (gpio_dev_fd < 0)
+                gpio_dev_fd = open("/dev/gpio", O_RDWR);
         if (gpio_dev_fd < 0) {
                 return;
         }
 
-        for (i = 0; i < cnt; i++) {
+#if BOARD_HAS_CONFIG_WORK_RELAY
+        gpio_ioctl_arg_t arg;
+        for (int i = 0; i < cnt; i++) {
                 arg.pin = relay_pins[i];
                 ioctl(gpio_dev_fd, KD_IOCTL_SET_OUTPUT, &arg);
         }
+#else
+        /* Avalon Q: no control-board relay. The chain reset (GPIO2) is set up
+         * separately by gpio_asic_rst_init(). TODO(avalon-q): if the 10-string
+         * chain needs other GPIOs configured here, add them. */
+        (void)cnt;
+#endif
 }
 
 void gpio_set_value(uint8_t m, uint8_t value)
 {
+#if BOARD_HAS_CONFIG_WORK_RELAY
         gpio_ioctl_arg_t arg;
-
         arg.pin = relay_pins[m];
         ioctl(gpio_dev_fd, value ? KD_IOCTL_WRITE_HIGH : KD_IOCTL_WRITE_LOW, &arg);
+#else
+        (void)m;
+        (void)value;
+#endif
 }
 
 int gpio_asic_rst_init(void)

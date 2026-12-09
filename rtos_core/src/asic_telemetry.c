@@ -63,6 +63,23 @@ static void a3197s_calculate_hashrate(uint32_t *ghsmm)
 	*ghsmm /= 1000;
 }
 
+/* Recompute the nameplate hashrate (ghsmm) from the per-chip PLL core counts
+ * read into g_get_pllcnt every STATUS cycle, and publish it via set_ghsmm().
+ *
+ * WHY: a3197s_read_smartspeed_log() only calls a3197s_calculate_hashrate() when
+ * the chip's SmartSpeed log timer reaches g_ss_timer_valid_value, which on the
+ * Q rarely/never validates -> set_ghsmm() never ran -> ghsmm stuck at 0 ->
+ * mujina's board panel never populated and /dashboard + /data returned empty
+ * (the "info page not working" symptom). Calling this unconditionally from the
+ * STATUS loop keeps ghsmm live regardless of the SmartSpeed window. Validated
+ * earlier (doc: rtos builds 3b0afb7a / f16c653a / 9deae03b). */
+void asic_recompute_ghsmm(void)
+{
+	uint32_t g;
+	a3197s_calculate_hashrate(&g);
+	set_ghsmm(g);
+}
+
 static double a3197s_calculate_smartspeed_error_rate(uint32_t *ghsspd)
 {
 	uint16_t i, j;
